@@ -60,14 +60,10 @@ class NatNetPoseStream:
         self,
         server_ip: str,
         client_ip: str,
-        multicast: bool = False,
         sdk_dir: Optional[str] = None,
     ):
         self.server_ip = server_ip
         self.client_ip = client_ip
-        # Lab uses unicast (False). Multicast is the Motive default and will
-        # not reach the laptop on this TP-Link setup.
-        self.multicast = multicast
         self.sdk_dir = sdk_dir
         # NatNet thread writes, control loop reads.
         self._lock = threading.Lock()
@@ -102,7 +98,7 @@ class NatNetPoseStream:
             client.set_server_address(self.server_ip)
             client.set_client_address(self.client_ip)
             if hasattr(client, "set_use_multicast"):
-                client.set_use_multicast(self.multicast)
+                client.set_use_multicast(False)  # lab is always unicast
             if hasattr(client, "set_print_level"):
                 client.set_print_level(0)
             if hasattr(client, "rigid_body_listener"):
@@ -112,7 +108,7 @@ class NatNetPoseStream:
             ok = client.run() if hasattr(client, "run") else True
             if ok is False:
                 raise RuntimeError(
-                    "NatNetClient.run() failed. Check Motive streaming, IPs, unicast/multicast."
+                    "NatNetClient.run() failed. Check Motive streaming, IPs, and unicast."
                 )
         else:
             client.serverIPAddress = self.server_ip
@@ -125,10 +121,7 @@ class NatNetPoseStream:
 
         self._client = client
         self._running = True
-        print(
-            f"NatNet started (server={self.server_ip}, client={self.client_ip}, "
-            f"multicast={self.multicast})"
-        )
+        print(f"NatNet started (server={self.server_ip}, client={self.client_ip}, unicast)")
 
     def seen_ids(self) -> list[int]:
         """IDs that have sent at least one packet. Used in the wait timeout error."""

@@ -144,15 +144,14 @@ python run_hardware.py \
  --target-rb-id <OBJECT_STREAMING_ID> \
  --target-height 1.0 \
  --bound_range 3.0 \
- --rate-max 3 \
- --min-thrust 0.6
+ --rate-max 3
 ```
 
 Two drones: pass two URIs, two `--thrust-scale` values, and two `--mocap-rb-id` values, in the same order. Point `--checkpoint` at `../../rl_models/gpu/MAPPO_moving_target_checkpoint` (a folder, not a `.pkl`). `--target` is the first drone’s lock. `--formation-offset 0.5` puts the second drone’s goal 0.5 m behind the chase point.
 
-`--thrust-scale` depends on the drone and the battery. Start near `0.85` on a fresh pack and watch height. A scale that is too high climbs away; one that is too low never leaves the table. `--min-thrust 0.6` keeps the motors from cutting in the air. `--rate-max 3` is the command scaling used in this lab. The default of `1` is too weak and the drone drifts.
+`--thrust-scale` depends on the drone and the battery. Start near `0.85` on a fresh pack and watch height. A scale that is too high climbs away; one that is too low never leaves the table. Policy thrust is floored at 0.6 × hover in the script so motors do not cut. `--rate-max 3` is the command scaling used in this lab. The default of `1` is too weak and the drone drifts.
 
-Drop `--target-rb-id` if you are not following a physical object. With an object, the script uses the object’s XY, holds Z at `--target-height`, and slides the chase point toward it no faster than `--target-max-speed` (default 0.2 m/s, the training limit). `--target-speed` is ignored in that mode. Walk the object at 0.2 m/s or slower. Hold it still for the first flight.
+Drop `--target-rb-id` if you are not following a physical object (the chase point then stays at `--target`). With an object, the script uses the object’s XY, holds Z at `--target-height`, and slides the chase point toward it no faster than `--target-max-speed` (default 0.2 m/s, the training limit). Walk the object at 0.2 m/s or slower. Hold it still for the first flight.
 
 ## What the script does with each pose
 
@@ -160,7 +159,7 @@ Motive publishes `(x, y-up, z)`. `motive_frame.py` always turns that into policy
 
 Each control step overwrites that drone’s position and quaternion with the latest converted pose. Velocity is the change between the last two positions. The loop runs at about 37–42 Hz. The policy was trained at 50 Hz.
 
-Motive 4.x does not send a tracking-valid flag. An untracked body keeps streaming its last pose, so a frozen pose looks live. `--target-lost-time` (default 0.5 s) lands a drone only when Motive stops sending new timestamps. It does not catch a repeated frozen pose. Before every flight, nudge the drone in Motive and confirm the pose moves.
+Motive 4.x does not send a tracking-valid flag. An untracked body keeps streaming its last pose, so a frozen pose looks live. Before every flight, nudge the drone in Motive and confirm the pose moves.
 
 `--max-height` (default 1.8 m) lands a climb. `--bound_range 3.0` is the cage-sized position bound.
 
