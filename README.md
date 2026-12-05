@@ -7,8 +7,8 @@
 - Start Date: 2026-09-09
 
 ## 🎯 Project Overview
-- **Goal**: Multi-agent reinforcmenet learning applied to crazyflie drones
-- **Platform**: Crazyflie (Simulation and possibly on real drones)
+- **Goal**: Multi-agent reinforcmenet learning applied to crazyflie drones for cooperative moving target following
+- **Platform**: Crazyflie (Simulation and on real drones)
 - **Methods**: Multi-Agent PPO (MAPPO)
 
 ## 📅 Roadmap
