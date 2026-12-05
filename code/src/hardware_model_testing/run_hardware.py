@@ -52,6 +52,51 @@ SIM_RESYNC_STEPS = 25  # 0.5 s at 50 Hz
 # Mocap poses tilted more than this are treated as bad samples, not a real start.
 SIM_MAX_SYNC_TILT_DEG = 20.0
 
+# Moving target, matching the training env (TRAINING_POS_RANGE, FORMATION_OFFSET, MIN_TARGET_NORM_DIST)
+TARGET_BOUNCE_RANGE = 2.0
+FORMATION_OFFSET = 0.5
+TARGET_MAX_SPEED = 0.2  # fastest target the policy saw in training (m/s)
+MIN_TARGET_NORM_DIST = 0.5
+
+def load_brax_params(path: str):
+    """Load Brax PPO params, including checkpoints saved by a newer Brax than this laptop's."""
+    try:
+        return model.load_params(path)
+    except AttributeError:
+        pass
+
+    import pickle
+    from brax.training.acme import running_statistics
+
+    class _Saved:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+
+        def __setstate__(self, state):
+            self.state = state
+
+    class _CompatUnpickler(pickle.Unpickler):
+        def find_class(self, module, name):
+            if name in ("NormalizationMode", "RunningStatisticsState"):
+                return type(name, (_Saved,), {})
+            return super().find_class(module, name)
+
+    with open(path, "rb") as f:
+        normalizer, *rest = _CompatUnpickler(f).load()
+    state = normalizer.state
+    if float(state.get("std_eps", 0.0)) != 0.0 or state["mode"].args != (0,):
+        raise ValueError(f"{path}: unsupported normalizer (std_eps={state.get('std_eps')}, mode={state['mode'].args})")
+    count = state["count"]
+    count = np.float32(int(count.hi) * 2**32 + int(count.lo)) if hasattr(count, "lo") else count
+    normalizer = running_statistics.RunningStatisticsState(
+        mean=state["mean"],
+        std=state["std"],
+        count=np.asarray(count, dtype=np.float32),
+        summed_variance=state["summed_variance"],
+    )
+    return (normalizer, *rest)
+
+
 _ASSET_DIR = os.path.join(
     os.path.dirname(__file__),
     "..",
@@ -194,6 +239,7 @@ class CrazyflieHardwareInterface:
         self.use_mocap = False
         self.zero_tilt = False
         self.thrust_scale = HARDWARE_THRUST_SCALE
+        self.rate_max = 1.0  # deg/s sent for a full-scale (+/-1) roll/pitch/yaw action
         
         # State variables (updated by log callbacks, or OptiTrack when use_mocap)
         self.position = np.zeros(3, dtype=np.float32) # [x, y, z] in meters
@@ -202,6 +248,8 @@ class CrazyflieHardwareInterface:
         self.angular_velocity = np.zeros(3, dtype=np.float32) # [gx, gy, gz] in radians
         self._mocap_prev_pos = None
         self._mocap_prev_t = None
+        self.level_correction: R | None = None  # body-frame rotation that zeroes the tilt measured at startup
+        self.mocap_fresh_t = time.time()  # wall time of the last new Motive frame for this drone
         
         self.connected = False
         self.scf = None
@@ -321,12 +369,14 @@ class CrazyflieHardwareInterface:
         xyz_motive: np.ndarray,
         quat_xyzw_motive: np.ndarray,
         timestamp: float,
-        flip_x: bool,
-        flip_y: bool,
     ) -> None:
         """Overwrite world pose from Motive (Y-up) after converting to policy Z-up."""
-        pos = motive_to_policy_position(xyz_motive, flip_x=flip_x, flip_y=flip_y)
-        quat = motive_to_policy_quaternion(quat_xyzw_motive, flip_x=flip_x, flip_y=flip_y)
+        pos = motive_to_policy_position(xyz_motive)
+        quat = motive_to_policy_quaternion(quat_xyzw_motive)
+        if self.level_correction is not None:
+            quat = (R.from_quat(quat) * self.level_correction).as_quat().astype(np.float32)
+        if timestamp != self._mocap_prev_t:
+            self.mocap_fresh_t = time.time()
         if self._mocap_prev_pos is not None and self._mocap_prev_t is not None:
             dt = timestamp - self._mocap_prev_t
             if dt > 1e-4:
@@ -437,6 +487,9 @@ class CrazyflieHardwareInterface:
         if not self.connected:
             print(f"Drone {self.drone_id} not connected, cannot send action")
             return
+
+        # cflib cannot pack NaN; a NaN policy output (e.g. after a crash) becomes zero thrust
+        action = np.nan_to_num(np.asarray(action, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
         
         # NOTE: The MuJoCo menagerie model we tested with has its control ranges as somewhat arbitrary.
         # As such, we have experimentally adjusted the controls here (thrust scaling and deg/s clamping)
@@ -455,7 +508,7 @@ class CrazyflieHardwareInterface:
         thrust_percent = np.clip((thrust / SIM_THRUST_MAX) * 100.0, 0.0, 100.0)
         
         # Map [-1, 1] limits to deg/s limits for safety
-        rate_max = 1.0
+        rate_max = self.rate_max
         roll_rate_deg  = np.clip(roll  * rate_max, -rate_max, rate_max)
         pitch_rate_deg = np.clip(pitch * rate_max, -rate_max, rate_max)
         yaw_rate_deg   = np.clip(yaw   * rate_max, -rate_max, rate_max)
@@ -491,10 +544,20 @@ class HardwareDeploymentController:
             drone_offset: np.ndarray,
             mocap_stream: NatNetPoseStream | None = None,
             mocap_rb_ids: List[int] | None = None,
-            mocap_flip_x: bool = False,
-            mocap_flip_y: bool = False,
             zero_tilt: bool = False,
             thrust_scales: List[float] | None = None,
+            target_speed: float = 0.0,
+            target_heading_deg: float = 180.0,
+            formation_offset: float = FORMATION_OFFSET,
+            rate_max: float = 1.0,
+            min_thrust: float = 0.0,
+            target_rb_id: int | None = None,
+            target_height: float | None = None,
+            target_max_speed: float = TARGET_MAX_SPEED,
+            target_box: List[float] | None = None,
+            target_lost_time: float = 0.5,
+            level_at_start: bool = False,
+            max_height: float = np.inf,
         ):
         """
         Initialize hardware deployment controller
@@ -512,6 +575,12 @@ class HardwareDeploymentController:
         """
         self.num_drones = len(uris)
         self.target_pos = target_pos
+        self.target_speed = float(target_speed)
+        heading = np.radians(target_heading_deg)
+        self.target_dir = np.array([np.cos(heading), np.sin(heading), 0.0], dtype=np.float64)
+        # Fixed for the flight, like training: a bounce must not swap Max's slot across Ruby
+        slots = np.arange(self.num_drones, dtype=np.float64)[:, None]
+        self.target_offsets = -slots * formation_offset * self.target_dir[None, :]
         self.control_rate = control_rate
         self.dt = 1.0 / control_rate
         
@@ -520,17 +589,46 @@ class HardwareDeploymentController:
         self.drones = [CrazyflieHardwareInterface(uri, i, drone_pos_offsets[i]) for i, uri in enumerate(uris)]
         self.mocap_stream = mocap_stream
         self.mocap_rb_ids = mocap_rb_ids or []
-        self.mocap_flip_x = mocap_flip_x
-        self.mocap_flip_y = mocap_flip_y
         if self.mocap_stream is not None:
+            # OptiTrack positions are already absolute; the start offset is only for flow-deck runs
             for drone in self.drones:
                 drone.use_mocap = True
+                drone.position_offset = np.zeros(3, dtype=np.float32)
         for drone in self.drones:
             drone.zero_tilt = zero_tilt
         if thrust_scales is not None:
             for drone, scale in zip(self.drones, thrust_scales):
                 drone.thrust_scale = scale
         print("Thrust scale per drone: " + ", ".join(f"{d.uri}={d.thrust_scale:.2f}" for d in self.drones))
+        for drone in self.drones:
+            drone.rate_max = rate_max
+        print(f"Max roll/pitch/yaw rate: {rate_max:.1f} deg/s")
+        self.min_thrust = min_thrust
+        print(f"Policy thrust floor: {min_thrust:.2f} x hover")
+        self.level_at_start = level_at_start
+        self.max_height = float(max_height)
+        self.target_rb_id = target_rb_id
+        self.target_height = float(target_pos[2] if target_height is None else target_height)
+        self.target_max_speed = float(target_max_speed)
+        self.target_box = None if target_box is None else np.asarray(target_box, dtype=np.float64)
+        self.target_lost_time = float(target_lost_time)
+        self._target_obj_pos: np.ndarray | None = None
+        self._target_obj_ts: float | None = None
+        self._target_obj_fresh_t = 0.0
+        if self.target_rb_id is not None:
+            if mocap_stream is None:
+                raise ValueError("--target-rb-id needs --mocap (the target object is tracked by OptiTrack).")
+            box = "none" if self.target_box is None else self.target_box.round(2).tolist()
+            print(
+                f"Target: physical object rigid body {self.target_rb_id}, start {self.target_pos}, "
+                f"height {self.target_height:.2f} m, max speed {self.target_max_speed:.2f} m/s, "
+                f"safe box [xmin, xmax, ymin, ymax] {box}, per-drone offsets {self.target_offsets.round(2).tolist()}"
+            )
+        else:
+            print(
+                f"Target: start {self.target_pos}, speed {self.target_speed:.2f} m/s, "
+                f"heading {target_heading_deg:.0f} deg, per-drone offsets {self.target_offsets.round(2).tolist()}"
+            )
         
         # Load agent (single or double)
         if self.num_drones > 1:
@@ -548,11 +646,15 @@ class HardwareDeploymentController:
             
             self.agent = inference_fn
         else:
+            from brax.training.acme import running_statistics
+
+            params = load_brax_params(model_checkpoint_path)
+            # Training used normalize_observations=True; without this the policy sees raw inputs
             ppo_net = ppo_networks.make_ppo_networks(
-                observation_size=PER_AGENT_OBS_DIM,
+                observation_size=int(params[0].mean.shape[-1]),
                 action_size=4,
+                preprocess_observations_fn=running_statistics.normalize,
             )
-            params = model.load_params(model_checkpoint_path)
             inference_fn = ppo_networks.make_inference_fn(ppo_net)(params=params, deterministic=True)
             self.agent = inference_fn
 
@@ -614,10 +716,48 @@ class HardwareDeploymentController:
                 f"Mocap pose locked at {self.drones[0].position}; "
                 f"policy target {self.target_pos}"
             )
+            for i, drone in enumerate(self.drones):
+                rot = R.from_quat(drone.quaternion).as_matrix()
+                yaw = np.degrees(np.arctan2(rot[1, 0], rot[0, 0]))
+                tilt = ShadowSim._tilt_deg(drone.quaternion)
+                print(
+                    f"Drone {i + 1} mocap yaw {yaw:.0f} deg, tilt {tilt:.1f} deg "
+                    f"(training starts near yaw 0 and tilt 0)"
+                )
+                if tilt > 20.0:
+                    raise RuntimeError(
+                        f"Drone {i + 1} mocap tilt is {tilt:.0f} deg on the floor; "
+                        "check the rigid body in Motive before flying."
+                    )
+                if self.level_at_start:
+                    # Keep the measured yaw, drop the tilt: R_level = Rz(yaw) = R_measured * correction
+                    measured = R.from_quat(drone.quaternion)
+                    drone.level_correction = measured.inv() * R.from_euler("z", yaw, degrees=True)
+                    drone.quaternion = R.from_euler("z", yaw, degrees=True).as_quat().astype(np.float32)
+                    print(f"Drone {i + 1} levelled: removed {tilt:.1f} deg of startup tilt")
+            if self.target_rb_id is not None:
+                self.mocap_stream.wait_for_pose(self.target_rb_id)
+                if not self._read_target_object():
+                    raise RuntimeError(
+                        f"Target object rigid body {self.target_rb_id} is not tracked; check it in Motive."
+                    )
+                print(
+                    f"Target object at {self._target_obj_pos.round(3)}; drones see "
+                    f"{self._target_goal().round(3)} (fixed height, safe box)"
+                )
+
+        target_base = np.asarray(self.target_pos, dtype=np.float64).copy()
+        if self.target_rb_id is not None:
+            target_base[2] = self.target_height
+            target_base = self._clamp_to_box(target_base)
+        target_dir = self.target_dir.copy()
+        targets = target_base[None, :] + self.target_offsets
 
         initial_drone_dists = []
-        for drone in self.drones:
-            initial_drone_dists.append(np.linalg.norm(drone.position - self.target_pos))
+        for i, drone in enumerate(self.drones):
+            dist = np.linalg.norm(drone.position + drone.position_offset - targets[i])
+            initial_drone_dists.append(max(dist, MIN_TARGET_NORM_DIST))
+        last_target_t = time.time()
 
         prev_action = np.zeros((self.num_drones, 4), dtype=np.float32)
         shadow = ShadowSim(self.drones)
@@ -633,11 +773,26 @@ class HardwareDeploymentController:
                     if self.mocap_stream is not None:
                         self._apply_mocap_to_drones()
 
+                    # Real elapsed time, so the target moves at target_speed m/s even if the loop runs below 50 Hz
+                    now = time.time()
+                    if self.target_rb_id is not None:
+                        self._read_target_object()
+                        if now - self._target_obj_fresh_t > self.target_lost_time and not safety_triggered:
+                            print(
+                                f"Target object lost for over {self.target_lost_time:.1f} s; landing."
+                            )
+                            safety_triggered = True
+                        target_base = self._follow_target_object(target_base, now - last_target_t)
+                    else:
+                        target_base, target_dir = self._move_target(target_base, target_dir, now - last_target_t)
+                    last_target_t = now
+                    targets = target_base[None, :] + self.target_offsets
+
                     observations_per_drone = []
                     obs_tuples = []
                     for i, drone in enumerate(self.drones):
                         obs_flat, obs_tuple = drone.get_observation(
-                            self.target_pos, 
+                            targets[i],
                             self.drones,
                             initial_drone_dists[i],
                             prev_action[i],
@@ -651,8 +806,20 @@ class HardwareDeploymentController:
                     if time_left < land_at_time_left:
                         safety_triggered = True
                     
-                    for drone in self.drones:
+                    for i, drone in enumerate(self.drones):
                         if np.any(np.abs(drone.position) > bound_range):
+                            safety_triggered = True
+                            break
+                        if drone.position[2] > self.max_height and not safety_triggered:
+                            print(f"Drone {i + 1} above --max-height {self.max_height:.2f} m; landing.")
+                            safety_triggered = True
+                            break
+                        if (
+                            self.mocap_stream is not None
+                            and time.time() - drone.mocap_fresh_t > self.target_lost_time
+                            and not safety_triggered
+                        ):
+                            print(f"Drone {i + 1} mocap stopped updating for over {self.target_lost_time:.1f} s; landing.")
                             safety_triggered = True
                             break
 
@@ -678,9 +845,13 @@ class HardwareDeploymentController:
                             action, _ = self.agent(observations_per_drone, jax.random.PRNGKey(0))
                             action = np.array(action).reshape((-1,))
                         
+                    use_thrust_floor = self.min_thrust > 0 and not (safety_triggered or dummy_policy)
+
                     # Send action(s) to drone(s) and to the shadow sim (sim units, not motor scale)
                     for i, drone in enumerate(self.drones):
-                        drone_action = action[4 * i : 4 * (i+1)]
+                        drone_action = np.array(action[4 * i : 4 * (i+1)], dtype=np.float64)
+                        if use_thrust_floor:
+                            drone_action[0] = max(drone_action[0], self.min_thrust * HOVER_THRUST / drone.thrust_scale)
                         drone.send_action(drone_action)
                     sim_pos = shadow.step(action, self.drones)
                     
@@ -693,7 +864,9 @@ class HardwareDeploymentController:
                         log_file.write(
                             f"Step {step_count}, Drone {i+1}, "
                             f"Pos={pos}, "
-                            f"SimPos={sim_pos[i]}, "
+                            f"Target={targets[i]}, "
+                            + (f"TargetObj={self._target_obj_pos}, " if self.target_rb_id is not None else "")
+                            + f"SimPos={sim_pos[i]}, "
                             f"Vel={vel}, "
                             f"AngVel={ang_vel}, "
                             f"R={rot_mat}, "
@@ -728,6 +901,55 @@ class HardwareDeploymentController:
             print(f"  Average rate: {step_count/elapsed_total:.1f} Hz")
             shadow.summary()
 
+    def _move_target(self, base: np.ndarray, target_dir: np.ndarray, dt: float):
+        """Advance the moving base point and bounce it off the +/- TARGET_BOUNCE_RANGE walls in X and Y."""
+        base = base + target_dir * self.target_speed * dt
+        past_wall = (
+            ((base[:2] > TARGET_BOUNCE_RANGE) & (target_dir[:2] > 0))
+            | ((base[:2] < -TARGET_BOUNCE_RANGE) & (target_dir[:2] < 0))
+        )
+        target_dir = target_dir.copy()
+        target_dir[:2] = np.where(past_wall, -target_dir[:2], target_dir[:2])
+        base[:2] = np.clip(base[:2], -TARGET_BOUNCE_RANGE, TARGET_BOUNCE_RANGE)
+        return base, target_dir
+
+    def _read_target_object(self) -> bool:
+        """Update the physical target's position; True only when Motive sent a new valid frame."""
+        packed = self.mocap_stream.get_raw_pose(self.target_rb_id)
+        if packed is None:
+            return False
+        xyz_m, _, valid, ts = packed
+        if not valid or ts == self._target_obj_ts:
+            return False
+        self._target_obj_pos = motive_to_policy_position(xyz_m).astype(np.float64)
+        self._target_obj_ts = ts
+        self._target_obj_fresh_t = time.time()
+        return True
+
+    def _clamp_to_box(self, point: np.ndarray) -> np.ndarray:
+        if self.target_box is None:
+            return point
+        point = point.copy()
+        point[0] = np.clip(point[0], self.target_box[0], self.target_box[1])
+        point[1] = np.clip(point[1], self.target_box[2], self.target_box[3])
+        return point
+
+    def _target_goal(self) -> np.ndarray:
+        """Where the drones should head: the object's x/y at the fixed flying height, kept inside the safe box."""
+        goal = self._target_obj_pos.copy()
+        goal[2] = self.target_height
+        return self._clamp_to_box(goal)
+
+    def _follow_target_object(self, base: np.ndarray, dt: float) -> np.ndarray:
+        """Slide the policy target toward the object no faster than the speed seen in training."""
+        step = self._target_goal() - base
+        dist = np.linalg.norm(step)
+        # A slow loop step (e.g. the first policy call compiling) must not become one big target jump
+        max_step = self.target_max_speed * min(max(dt, 0.0), 2.0 * self.dt)
+        if dist > max_step:
+            step *= max_step / dist
+        return base + step
+
     def _apply_mocap_to_drones(self) -> None:
         for drone, rb_id in zip(self.drones, self.mocap_rb_ids):
             packed = self.mocap_stream.get_raw_pose(rb_id)
@@ -736,13 +958,7 @@ class HardwareDeploymentController:
             xyz_m, quat_m, valid, ts = packed
             if not valid:
                 continue
-            drone.apply_mocap_pose(
-                xyz_m,
-                quat_m,
-                ts,
-                flip_x=self.mocap_flip_x,
-                flip_y=self.mocap_flip_y,
-            )
+            drone.apply_mocap_pose(xyz_m, quat_m, ts)
 
 
 def main():
@@ -857,14 +1073,16 @@ def main():
         help="Motive rigid-body Streaming ID, one per --uri (see Properties)",
     )
     parser.add_argument(
-        "--mocap-flip-x",
-        action="store_true",
-        help="Flip policy X after Y-up conversion if the cage axis is mirrored",
+        "--max-height",
+        type=float,
+        default=1.8,
+        help="Land if any drone climbs above this policy z (m). The table top is about 0.72.",
     )
     parser.add_argument(
-        "--mocap-flip-y",
+        "--level-at-start",
         action="store_true",
-        help="Flip policy Y after Y-up conversion if the cage axis is mirrored",
+        help="Treat each drone as level while it sits on the table at startup, removing a constant "
+             "tilt error in its Motive rigid body (yaw is kept).",
     )
     parser.add_argument(
         "--zero-tilt",
@@ -879,6 +1097,69 @@ def main():
         help=f"Sim-to-motor thrust scale, one per --uri (default {HARDWARE_THRUST_SCALE} for all). "
              "Measured hover calibration: about 0.85 for Ruby and 0.93 for Max.",
     )
+    parser.add_argument(
+        "--target-speed",
+        type=float,
+        default=0.0,
+        help="Moving target speed in m/s (0 = still target at --target). Training used up to 0.2.",
+    )
+    parser.add_argument(
+        "--target-heading",
+        type=float,
+        default=180.0,
+        help="Moving target heading in degrees in the XY plane (180 = toward -X, same as sim test rollouts).",
+    )
+    parser.add_argument(
+        "--formation-offset",
+        type=float,
+        default=FORMATION_OFFSET,
+        help="Meters each later drone's target sits behind the moving point (MAPPO only).",
+    )
+    parser.add_argument("--rate-max", type=float, default=1.0, help="Roll/pitch/yaw rate in deg/s for a full-scale policy action")
+    parser.add_argument(
+        "--min-thrust",
+        type=float,
+        default=0.0,
+        help="Lowest policy thrust as a fraction of hover (e.g. 0.6) so the motors never stop mid-air; 0 = off",
+    )
+    parser.add_argument(
+        "--target-rb-id",
+        type=int,
+        default=None,
+        help="Motive Streaming ID of a physical target object; the drones follow it instead of a simulated target.",
+    )
+    parser.add_argument(
+        "--target-height",
+        type=float,
+        default=None,
+        help="Flying height (policy z) for the physical target; its own height is ignored (default: --target z).",
+    )
+    parser.add_argument(
+        "--target-box",
+        type=float,
+        nargs=4,
+        metavar=("XMIN", "XMAX", "YMIN", "YMAX"),
+        default=None,
+        help="Keep the physical target inside this x/y box (policy frame), e.g. over the table.",
+    )
+    parser.add_argument(
+        "--target-max-speed",
+        type=float,
+        default=TARGET_MAX_SPEED,
+        help="Fastest the drones' target may slide toward the physical object (m/s). Training used up to 0.2.",
+    )
+    parser.add_argument(
+        "--target-lost-time",
+        type=float,
+        default=0.5,
+        help="Land if the physical target is not seen by Motive for this many seconds.",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=str,
+        default=None,
+        help="Override the model path (default: PPO_brax_model_checkpoint.pkl or MAPPO_model_checkpoint).",
+    )
     
     args = parser.parse_args()
     
@@ -887,6 +1168,20 @@ def main():
     if args.thrust_scale is not None and len(args.thrust_scale) != num_drones:
         print("Pass as many --thrust-scale values as --uri values")
         sys.exit(1)
+    if args.target_rb_id is not None:
+        if not args.mocap:
+            print("--target-rb-id needs --mocap (the target object is tracked by OptiTrack)")
+            sys.exit(1)
+        if args.mocap_rb_id and args.target_rb_id in args.mocap_rb_id:
+            print("--target-rb-id must be a different rigid body from the drones' --mocap-rb-id")
+            sys.exit(1)
+        if args.target_speed > 0:
+            print("Ignoring --target-speed: the physical target object sets the motion")
+        if args.target_box is not None and (
+            args.target_box[0] >= args.target_box[1] or args.target_box[2] >= args.target_box[3]
+        ):
+            print("--target-box must be XMIN XMAX YMIN YMAX with XMIN < XMAX and YMIN < YMAX")
+            sys.exit(1)
 
     # Configure model path based on num_drones
     if num_drones > 1:
@@ -897,6 +1192,9 @@ def main():
         model_path = os.path.abspath(
             os.path.join(os.getcwd(), "..", "..", "rl_models", "gpu", "PPO_brax_model_checkpoint.pkl")
         )
+    if args.checkpoint is not None:
+        model_path = os.path.abspath(args.checkpoint)
+    print(f"Loading model from {model_path}")
     
     target_pos = np.array(args.target, dtype=np.float32)
 
@@ -934,10 +1232,20 @@ def main():
         drone_offset=np.array(args.starting_pos_offset),
         mocap_stream=mocap_stream,
         mocap_rb_ids=mocap_rb_ids,
-        mocap_flip_x=args.mocap_flip_x,
-        mocap_flip_y=args.mocap_flip_y,
         zero_tilt=args.zero_tilt,
         thrust_scales=args.thrust_scale,
+        target_speed=args.target_speed,
+        target_heading_deg=args.target_heading,
+        formation_offset=args.formation_offset,
+        rate_max=args.rate_max,
+        min_thrust=args.min_thrust,
+        target_rb_id=args.target_rb_id,
+        target_height=args.target_height,
+        target_max_speed=args.target_max_speed,
+        target_box=args.target_box,
+        target_lost_time=args.target_lost_time,
+        level_at_start=args.level_at_start,
+        max_height=args.max_height,
     )
     
     # Connect to drones

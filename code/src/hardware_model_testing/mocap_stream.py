@@ -14,6 +14,7 @@ import numpy as np
 
 
 def _load_natnet_client(sdk_dir: Optional[str]):
+    # Import NatNetClient from --mocap-sdk-dir, else from this folder.
     search = []
     if sdk_dir:
         search.append(os.path.abspath(sdk_dir))
@@ -34,7 +35,11 @@ def _load_natnet_client(sdk_dir: Optional[str]):
 
 
 def _silence_natnet_prints(NatNetClient) -> None:
-    """SDK 4.x prints 'MoCap Frame: N' on every packet even when print_level=0."""
+    """Drop SDK 4.x 'MoCap Frame: N' prints so the flight terminal stays readable.
+
+    set_print_level(0) is not enough; the SDK still prints every packet.
+    We wrap its private __process_message and swallow stdout.
+    """
     orig = getattr(NatNetClient, "_NatNetClient__process_message", None)
     if orig is None or getattr(orig, "_mocap_quiet", False):
         return
@@ -49,7 +54,7 @@ def _silence_natnet_prints(NatNetClient) -> None:
 
 
 class NatNetPoseStream:
-    """Background NatNet client; get_raw_pose() returns Motive Y-up position/quat."""
+    """Background NatNet client. get_raw_pose() is Motive Y-up, not policy Z-up."""
 
     def __init__(
         self,
@@ -60,9 +65,13 @@ class NatNetPoseStream:
     ):
         self.server_ip = server_ip
         self.client_ip = client_ip
+        # Lab uses unicast (False). Multicast is the Motive default and will
+        # not reach the laptop on this TP-Link setup.
         self.multicast = multicast
         self.sdk_dir = sdk_dir
+        # NatNet thread writes, control loop reads.
         self._lock = threading.Lock()
+        # id -> (xyz metres, quat xyzw, valid, laptop time.time())
         self._poses: dict[int, tuple[np.ndarray, np.ndarray, bool, float]] = {}
         self._client: Any = None
         self._running = False
@@ -78,9 +87,12 @@ class NatNetPoseStream:
         packed = (pos, rot, valid, now)
         with self._lock:
             self._poses[rb_id] = packed
+            # Motive sometimes packs extra bits in the ID; --mocap-rb-id 86
+            # should still match.
             self._poses[rb_id & 0xFFFF] = packed
 
     def start(self) -> None:
+        """Connect to Motive and start the listener thread."""
         NatNetClient = _load_natnet_client(self.sdk_dir)
         _silence_natnet_prints(NatNetClient)
         client = NatNetClient()
@@ -119,10 +131,12 @@ class NatNetPoseStream:
         )
 
     def seen_ids(self) -> list[int]:
+        """IDs that have sent at least one packet. Used in the wait timeout error."""
         with self._lock:
             return sorted(self._poses.keys())
 
     def get_raw_pose(self, rigid_body_id: int) -> Optional[tuple[np.ndarray, np.ndarray, bool, float]]:
+        """Last packet for this Streaming ID, or None. Does not convert axes."""
         want = int(rigid_body_id)
         with self._lock:
             pose = self._poses.get(want)
@@ -131,6 +145,7 @@ class NatNetPoseStream:
             return self._poses.get(want & 0xFFFF)
 
     def wait_for_pose(self, rigid_body_id: int, timeout_s: float = 8.0):
+        """Block until this ID appears. Startup uses this so we do not arm with no stream."""
         deadline = time.time() + timeout_s
         while time.time() < deadline:
             pose = self.get_raw_pose(rigid_body_id)
@@ -140,10 +155,11 @@ class NatNetPoseStream:
         seen = self.seen_ids()
         raise TimeoutError(
             f"No NatNet rigid body id={rigid_body_id} after {timeout_s:.1f}s "
-            f"(seen ids={seen}). Use Motive Streaming ID, e.g. --mocap-rb-id 81."
+            f"(seen ids={seen}). Use Motive Streaming ID, e.g. --mocap-rb-id 86."
         )
 
     def shutdown(self) -> None:
+        """Stop the SDK client; swallow its shutdown prints."""
         self._running = False
         client = self._client
         if client is None:
