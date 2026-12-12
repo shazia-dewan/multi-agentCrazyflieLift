@@ -149,7 +149,7 @@ python run_hardware.py \
 
 Two drones: pass two URIs, two `--thrust-scale` values, and two `--mocap-rb-id` values, in the same order. Point `--checkpoint` at `../../rl_models/gpu/MAPPO_moving_target_checkpoint` (a folder, not a `.pkl`). `--target` is the first drone’s lock. `--formation-offset 0.5` puts the second drone’s goal 0.5 m behind the chase point.
 
-`--thrust-scale` depends on the drone and the battery. Start near `0.85` on a fresh pack and watch height. A scale that is too high climbs away; one that is too low never leaves the table. Policy thrust is floored at 0.6 × hover in the script so motors do not cut. `--rate-max 3` is the command scaling used in this lab. The default of `1` is too weak and the drone drifts.
+`--thrust-scale` depends on the drone and the battery. Start near `0.85` on a fresh pack and watch height. A scale that is too high climbs away; one that is too low never leaves the table. Policy thrust is floored at 0.6 × hover in the script so motors do not cut. `--rate-max 3` is the command scaling used in this lab for one drone, and `--rate-max 5` for two drones. The default of `1` is too weak and the drone drifts.
 
 Drop `--target-rb-id` if you are not following a physical object (the chase point then stays at `--target`). With an object, the script uses the object’s XY, holds Z at `--target-height`, and slides the chase point toward it no faster than `--target-max-speed` (default 0.2 m/s, the training limit). Walk the object at 0.2 m/s or slower. Hold it still for the first flight.
 

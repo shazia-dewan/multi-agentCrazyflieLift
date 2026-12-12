@@ -26,12 +26,12 @@ Two drones + OptiTrack + physical target (drone 1 URI/ID first, drone 2 second):
     python run_hardware.py \\
         --uri radio://0/80/2M/E7E7E7E703 radio://0/80/2M/FFE7E7E7E2 \\
         --checkpoint ../../rl_models/gpu/MAPPO_moving_target_checkpoint \\
-        --thrust-scale 0.85 0.78 \\
+        --thrust-scale 0.85 0.95 \\
         --mocap --mocap-server 192.168.50.160 --mocap-client 192.168.50.161 \\
         --mocap-rb-id 86 87 --level-at-start \\
-        --target <DRONE1_LOCK_X> <DRONE1_LOCK_Y> 1.0 --duration 10 \\
+        --target <DRONE1_LOCK_X> <DRONE1_LOCK_Y> 1.0 --duration 20 \\
         --target-heading 0 --target-rb-id 90 --target-height 1.0 \\
-        --formation-offset 0.5 --bound_range 3.0 --rate-max 3 \\
+        --formation-offset 0.5 --bound_range 3.0 --rate-max 5 \\
         --mocap-sdk-dir /path/to/NatNetSDK/Samples/PythonClient
 """
 
@@ -903,7 +903,7 @@ def main():
         nargs="+",
         default=None,
         help=f"Sim-to-motor thrust scale, one per --uri (default {HARDWARE_THRUST_SCALE} for all). "
-             "Typical lab values: 0.85 for drone 1, 0.78 for drone 2 on a fresh battery.",
+             "Typical lab values: 0.85 for drone 1, 0.95 for drone 2 on a fresh battery.",
     )
     parser.add_argument(
         "--target-heading",
